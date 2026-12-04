@@ -130,6 +130,7 @@ const state = {
   byId: new Map(),
   people: new Map(), // id -> { name, role, family_id }
   top10: {}, // personId -> [itemId, ...] for the lists this person may see
+  famTop: {}, // familyId -> { items, by, at } when a sibling set the family top 10 by hand
   loadedAt: 0,
 };
 
@@ -139,6 +140,7 @@ function ingest(data) {
   state.items = data.items;
   state.byId = new Map(data.items.map((i) => [i.id, i]));
   state.top10 = data.top10 || {};
+  state.famTop = data.family_top10 || {};
   state.stage = data.stage || null;
   state.people = new Map();
   for (const f of data.families) for (const m of f.members) state.people.set(String(m.id), { ...m, family_id: f.id });
@@ -152,6 +154,8 @@ const canRank = () => state.me.family_id != null;
 const canEdit = () => !!state.me.is_editor;
 // Siblings can adjust their own family's rank for an item while ranking is open.
 const canSetFamilyRank = () => state.me.role === 'sibling' && canRank() && rankingOpen();
+// Siblings can also adjust their family's top 10 while ranking is open.
+const canSetFamilyTop = () => canSetFamilyRank();
 const famSet = (item, famId) => (item.family_set || {})[String(famId)] || null;
 const photoOf = (item) => item.photos[0] || null;
 const rooms = () => [...new Set(state.items.map((i) => i.room).filter(Boolean))].sort();
@@ -974,7 +978,7 @@ function renderFamily() {
     <p class="page-sub">${isPushed() ? 'What your family received, your top 10s, and everything your family ranked.' : 'Your top 10, your family\'s top 10s, and everything your family has ranked.'}</p>
     ${stageNotice()}
     ${canRank() ? myTopHtml() : ''}
-    ${(() => { const t = familyTopsHtml(fam); return t ? `<section class="family-tops"><div class="top10-head"><h2 class="section-title">Your family's top 10s</h2><p class="top10-note">The family top 10 adds up everyone's lists: 1st place is worth 10 points, 10th is worth 1.</p></div>${t}</section>` : ''; })()}
+    ${(() => { const t = familyTopsHtml(fam); return t || canSetFamilyTop() ? `<section class="family-tops" id="family-tops"><div class="top10-head"><h2 class="section-title">Your family's top 10s</h2><p class="top10-note">${famTopNote(fam)}</p></div>${canSetFamilyTop() ? famTopEditorHtml(fam) : ''}<div id="fam-tops-view">${t}</div></section>` : ''; })()}
     <h2 class="section-title">Everything your family ranked</h2>
     <p class="table-note">The family rank starts as the lowest number any of you gave. ${esc(fam.name)} can adjust it${canSetFamilyRank() ? ': tap a family rank to change it' : ''}. “Set” marks a rank ${esc(fam.name)} adjusted.${isPushed() ? ' Went to shows which family each item was given to.' : ''}</p>
     ${tableToolbar(f, (opt) => `
@@ -1033,6 +1037,7 @@ function renderFamily() {
   });
   wireToolbar(f, 'fi_family', draw);
   wireMyTop();
+  wireFamTop(fam);
 }
 
 // ------------------------------------------------------------------ top 10
@@ -1200,12 +1205,12 @@ function wireMyTop() {
     saveTop(ids, `Added as number ${ids.length}`);
     if (ids.length >= TOP_N) picker.hidden = true; else drawPicker();
   });
-  wireDrag(box);
+  wireDrag(box, myTop, (ids, to) => saveTop(ids, `Moved to number ${to + 1}`));
 }
 
 // Drag to reorder, for mouse and touch alike (pointer events on the handle only,
 // so the page still scrolls normally everywhere else).
-function wireDrag(box) {
+function wireDrag(box, getIds, save) {
   let drag = null;
   box.addEventListener('pointerdown', (e) => {
     const handle = e.target.closest('.handle');
@@ -1264,9 +1269,9 @@ function wireDrag(box) {
     box.classList.remove('sorting');
     drag = null;
     if (from === to) return;
-    const ids = myTop();
+    const ids = getIds();
     ids.splice(to, 0, ids.splice(from, 1)[0]);
-    saveTop(ids, `Moved to number ${to + 1}`);
+    save(ids, to);
   };
   box.addEventListener('pointerup', end);
   box.addEventListener('pointercancel', end);
@@ -1307,7 +1312,28 @@ function sharedPicks(people) {
 // The family top 10, worked out from everyone's lists: 1st place is worth 10 points,
 // 10th is worth 1, and points add up across the family. Ties go to the item someone
 // placed higher, then to the item more people picked, then to catalog order.
+// A sibling can set the family top 10 by hand; then those places come first, as
+// they set them, and the automatic order only fills what follows (admin's "on
+// personal lists" lines). Everyone's own lists stay as they are.
 function familyTop(fam, limit = TOP_N) {
+  const auto = autoFamilyTop(fam);
+  const set = famTopSet(fam);
+  if (!set) return auto.slice(0, limit);
+  const byId = new Map(auto.map((e) => [e.id, e]));
+  const manual = set.items.filter((id) => state.byId.has(id))
+    .map((id) => ({ ...(byId.get(id) || { id, pts: 0, best: 99, who: [] }), set: true }));
+  if (limit <= TOP_N) return manual.slice(0, limit);
+  // Past the hand-set places, the rest only show as "on personal lists" (place 11+).
+  const inManual = new Set(manual.map((e) => e.id));
+  const pad = Array(TOP_N - manual.length).fill(null);
+  return [...manual, ...pad, ...auto.filter((e) => !inManual.has(e.id))].slice(0, limit);
+}
+const famTopSet = (fam) => {
+  const t = state.famTop[String(fam.id)];
+  return t && t.items && t.items.length ? t : null;
+};
+
+function autoFamilyTop(fam) {
   const score = new Map();
   for (const m of fam.members) {
     (state.top10[String(m.id)] || []).forEach((id, k) => {
@@ -1319,8 +1345,7 @@ function familyTop(fam, limit = TOP_N) {
   }
   const order = (id) => state.items.indexOf(state.byId.get(id));
   return [...score.values()]
-    .sort((a, b) => b.pts - a.pts || a.best - b.best || b.who.length - a.who.length || order(a.id) - order(b.id))
-    .slice(0, limit);
+    .sort((a, b) => b.pts - a.pts || a.best - b.best || b.who.length - a.who.length || order(a.id) - order(b.id));
 }
 
 // After the push, the family column says where each item went, on the same line as who picked it.
@@ -1332,29 +1357,219 @@ function famGot(i) {
 
 function familyStripHtml(fam, title = 'Family top 10') {
   const top = familyTop(fam);
+  const set = famTopSet(fam);
   const places = [];
   for (let k = 0; k < TOP_N; k++) {
     const e = top[k]; const i = e && state.byId.get(e.id);
-    const who = e && e.who.map((w) => `${w.person.id === state.me?.id ? 'You' : esc(w.person.name)} ${w.place}`).join(' · ');
+    const who = e && (e.who.map((w) => `${w.person.id === state.me?.id ? 'You' : esc(w.person.name)} ${w.place}`).join(' · ')
+      || `Added by ${esc(set?.by || 'a sibling')}`);
     places.push(i ? `
         <li class="${goneClass(i).trim()}"><a href="#/item/${esc(i.id)}">
           <span class="ph-box">${topThumb(i)}<span class="badge">${k + 1}</span></span>
           <span class="txt"><span class="t">${esc(i.name)}</span><span class="who">${who}${famGot(i)}</span></span>
         </a></li>` : `
-        <li class="none"><span class="ph-box"><span class="ph"></span><span class="badge">${k + 1}</span></span><span class="t">Not enough picks yet</span></li>`);
+        <li class="none"><span class="ph-box"><span class="ph"></span><span class="badge">${k + 1}</span></span><span class="t">${set ? 'Empty' : 'Not enough picks yet'}</span></li>`);
   }
   return `
     <div class="strip-wrap fam">
-      <h3 class="strip-title">${esc(title)} <span class="s">from everyone's lists</span></h3>
+      <h3 class="strip-title">${esc(title)} <span class="s">${set ? `set by ${esc(set.by || 'a sibling')}` : 'from everyone\'s lists'}</span></h3>
       <ol class="strip">${places.join('')}</ol>
     </div>`;
 }
 
 function familyTopsHtml(fam) {
-  if (!fam.members.some((m) => (state.top10[String(m.id)] || []).length)) return '';
+  if (!famTopSet(fam) && !fam.members.some((m) => (state.top10[String(m.id)] || []).length)) return '';
   const shared = sharedPicks(fam.members);
   return `<div class="tops-compare" style="--cols:${fam.members.length + 1}">${familyStripHtml(fam)}${fam.members
     .map((m) => topStripHtml(m, state.top10[String(m.id)] || [], shared)).join('')}</div>`;
+}
+
+// ------------------------------------------------------------ family top 10 (siblings)
+
+// A sibling can set their family's top 10 by hand: reorder it, take items out and
+// add any item the family ranked. Nobody's own ranks or top 10 change, and
+// "Reset to automatic" goes back to the list worked out from everyone's lists.
+function famTopNote(fam) {
+  const set = famTopSet(fam);
+  const auto = 'The family top 10 adds up everyone\'s lists: 1st place is worth 10 points, 10th is worth 1.';
+  if (!set) return auto;
+  return `${esc(set.by || 'A sibling')} set the family top 10 by hand${set.at ? ` on ${esc(shortDate(set.at))}` : ''}. Everyone's own lists stay as they are.`;
+}
+function shortDate(iso) {
+  try { return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); } catch { return ''; }
+}
+
+let famTopOpen = false;
+function famTopEditorHtml(fam) {
+  return `
+    <div class="ft-bar" id="ft-bar">${famTopBarHtml(fam)}</div>
+    <div class="ft-edit" id="ft-edit" ${famTopOpen ? '' : 'hidden'}>
+      <p class="ft-help" id="ft-help"></p>
+      <ol class="slots" id="fam-slots"></ol>
+      <div class="picker" id="fam-picker" hidden>
+        <div class="picker-head">
+          <input class="input" type="search" id="fam-picker-q" placeholder="Search what your family ranked" aria-label="Search what your family ranked" />
+          <button type="button" class="link-btn" id="fam-picker-close">Close</button>
+        </div>
+        <ul class="picker-list" id="fam-picker-list"></ul>
+      </div>
+    </div>`;
+}
+function famTopBarHtml(fam) {
+  const set = famTopSet(fam);
+  return famTopOpen
+    ? `<button type="button" class="btn small" data-ft-done>Done</button>${set ? '<button type="button" class="link-btn" data-ft-reset>Reset to automatic</button>' : ''}`
+    : `<button type="button" class="btn ghost small" data-ft-open>Adjust family top 10</button>${set ? '<button type="button" class="link-btn" data-ft-reset>Reset to automatic</button>' : ''}`;
+}
+
+const famTopIds = (fam) => familyTop(fam).map((e) => e.id);
+// "Kevin 2 · Adam 5" from the personal lists, or the family rank.
+function famTopWho(fam, i) {
+  const who = [];
+  for (const m of fam.members) {
+    const k = (state.top10[String(m.id)] || []).indexOf(i.id);
+    if (k >= 0) who.push(`${m.id === state.me.id ? 'You' : esc(m.name)}&nbsp;${k + 1}`);
+  }
+  const fr = i.family_best[String(fam.id)];
+  return [fr != null ? `Family rank ${fr}` : '', ...(who.length ? who : ['On no one\'s list'])].join(' · ');
+}
+
+function drawFamTop(fam) {
+  const box = document.getElementById('fam-slots');
+  if (!box) return;
+  const set = famTopSet(fam);
+  const items = topItems(famTopIds(fam));
+  document.getElementById('ft-help').innerHTML = set
+    ? `Changes save as you go. Your family sees this list; the admin uses it when sharing out items. Drag <span aria-hidden="true">⠿</span> to reorder.`
+    : `This is the automatic list. Your first change saves it as your family's list, and from then on it stays as you set it until you reset it. Nobody's own top 10 changes.`;
+  const rows = [];
+  for (let n = 1; n <= TOP_N; n++) {
+    const i = items[n - 1];
+    rows.push(i ? `
+        <li class="slot filled" data-id="${esc(i.id)}">
+          <button type="button" class="handle" aria-label="Drag ${esc(i.name)} to a new place" title="Drag to reorder"><span aria-hidden="true">⠿</span></button>
+          <span class="n">${n}</span>
+          <a class="slot-item" href="#/item/${esc(i.id)}">${topThumb(i)}
+            <span><span class="t">${esc(i.name)}</span><span class="s">${famTopWho(fam, i)}</span></span></a>
+          <span class="slot-tools">
+            <button type="button" class="sq" data-move="-1" aria-label="Move ${esc(i.name)} up" ${n === 1 ? 'disabled' : ''}>↑</button>
+            <button type="button" class="sq" data-move="1" aria-label="Move ${esc(i.name)} down" ${n === items.length ? 'disabled' : ''}>↓</button>
+            <button type="button" class="sq x" data-remove aria-label="Take ${esc(i.name)} out of the family top 10">×</button>
+          </span>
+        </li>` : `
+        <li class="slot empty">
+          <span class="handle-space"></span>
+          <span class="n">${n}</span>
+          <span class="slot-item"><span class="ph"></span><span class="s">Empty</span></span>
+          ${n === items.length + 1 ? '<button type="button" class="btn ghost small" data-add>Add</button>' : ''}
+        </li>`);
+  }
+  box.innerHTML = rows.join('');
+}
+
+function drawFamPicker(fam) {
+  const list = document.getElementById('fam-picker-list');
+  if (!list) return;
+  const q = document.getElementById('fam-picker-q').value.trim().toLowerCase();
+  const inTop = new Set(famTopIds(fam));
+  const fr = (i) => i.family_best[String(fam.id)];
+  const cands = state.items
+    .filter((i) => fr(i) != null && !inTop.has(i.id) && !i.hidden && matchesQuery(i, q))
+    .sort((a, b) => fr(a) - fr(b) || SORTS.catalog(a, b));
+  list.innerHTML = cands.length
+    ? cands.map((i) => `
+      <li><span class="slot-item">${topThumb(i)}<span><span class="t">${esc(i.name)}</span><span class="s">${famTopWho(fam, i)} · ${esc(i.room)}</span></span></span>
+        <button type="button" class="btn ghost small" data-pick="${esc(i.id)}">Add</button></li>`).join('')
+    : `<li class="empty-state">${q ? 'Nothing your family ranked matches.' : 'Everything your family ranked is already in the family top 10.'}</li>`;
+}
+
+function redrawFamTops(fam) {
+  const view = document.getElementById('fam-tops-view');
+  if (view) view.innerHTML = familyTopsHtml(fam);
+  const note = document.querySelector('#family-tops .top10-note');
+  if (note) note.innerHTML = famTopNote(fam);
+  const bar = document.getElementById('ft-bar');
+  if (bar) bar.innerHTML = famTopBarHtml(fam);
+  drawFamTop(fam);
+  if (!document.getElementById('fam-picker')?.hidden) drawFamPicker(fam);
+}
+
+async function saveFamTop(fam, ids, msg) {
+  const key = String(fam.id);
+  const before = state.famTop[key];
+  state.famTop[key] = ids.length ? { items: ids, by: state.me.name, at: new Date().toISOString() } : undefined;
+  redrawFamTops(fam);
+  try {
+    const saved = await state.api.setFamilyTop10(ids);
+    if (saved) state.famTop[key] = saved; else delete state.famTop[key];
+    if (msg) toast(msg);
+  } catch (err) {
+    if (!state.me) return;
+    state.famTop[key] = before;
+    redrawFamTops(fam);
+    toast(err.message, true);
+  }
+}
+
+function wireFamTop(fam) {
+  const sec = document.getElementById('family-tops');
+  const box = document.getElementById('fam-slots');
+  if (!sec || !box) return;
+  drawFamTop(fam);
+  const picker = document.getElementById('fam-picker');
+  sec.addEventListener('click', (e) => {
+    if (e.target.closest('[data-ft-open], [data-ft-done]')) {
+      famTopOpen = !famTopOpen;
+      document.getElementById('ft-edit').hidden = !famTopOpen;
+      if (!famTopOpen) picker.hidden = true;
+      redrawFamTops(fam);
+      return;
+    }
+    const reset = e.target.closest('[data-ft-reset]');
+    if (reset) {
+      if (!confirmInline(reset, 'Tap again to go back to the automatic family top 10.')) return;
+      saveFamTop(fam, [], 'Family top 10 is automatic again');
+    }
+  });
+  box.addEventListener('click', (e) => {
+    if (e.target.closest('[data-add]')) {
+      picker.hidden = false;
+      document.getElementById('fam-picker-q').value = '';
+      drawFamPicker(fam);
+      document.getElementById('fam-picker-q').focus({ preventScroll: true });
+      picker.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      return;
+    }
+    const row = e.target.closest('.slot.filled');
+    if (!row) return;
+    const ids = famTopIds(fam);
+    const at = ids.indexOf(row.dataset.id);
+    const mv = e.target.closest('[data-move]');
+    if (mv) {
+      const to = at + Number(mv.dataset.move);
+      if (to < 0 || to >= ids.length) return;
+      ids.splice(to, 0, ids.splice(at, 1)[0]);
+      saveFamTop(fam, ids).then(() => document.querySelector(`#fam-slots .slot[data-id="${CSS.escape(row.dataset.id)}"] [data-move="${mv.dataset.move}"]:not(:disabled)`)?.focus());
+      return;
+    }
+    if (e.target.closest('[data-remove]')) {
+      ids.splice(at, 1);
+      if (!ids.length) { toast('Keep at least one item, or use Reset to automatic.', true); return; }
+      saveFamTop(fam, ids, 'Taken out of the family top 10');
+    }
+  });
+  document.getElementById('fam-picker-close').addEventListener('click', () => { picker.hidden = true; });
+  document.getElementById('fam-picker-q').addEventListener('input', () => drawFamPicker(fam));
+  document.getElementById('fam-picker-list').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-pick]');
+    if (!b) return;
+    const ids = famTopIds(fam);
+    if (ids.length >= TOP_N) { toast('The family top 10 is full. Take one out first.', true); return; }
+    ids.push(b.dataset.pick);
+    saveFamTop(fam, ids, `Added as number ${ids.length}`);
+    if (ids.length >= TOP_N) picker.hidden = true; else drawFamPicker(fam);
+  });
+  wireDrag(box, () => famTopIds(fam), (ids, to) => saveFamTop(fam, ids, `Moved to number ${to + 1}`));
 }
 
 // Item page: add to / remove from your top 10.
@@ -1479,7 +1694,7 @@ function familyPlaces() {
   const out = new Map();
   for (const f of state.families) {
     const m = new Map();
-    familyTop(f, Infinity).forEach((e, k) => m.set(e.id, { place: k + 1, who: e.who }));
+    familyTop(f, Infinity).forEach((e, k) => { if (e) m.set(e.id, { place: k + 1, who: e.who, set: !!e.set }); });
     out.set(f.id, m);
   }
   return out;
@@ -1502,8 +1717,9 @@ function whyHtml(i, places) {
   for (const f of state.families) {
     const p = places.get(f.id)?.get(i.id);
     if (!p) continue;
-    const who = p.who.map((w) => `${esc(w.person.name)} ${w.place}`).join(', ');
-    if (p.place <= TOP_N) t10.push(`${esc(famShort(f.id))} #${p.place} <span class="whois">(${who})</span>`);
+    const who = p.who.map((w) => `${esc(w.person.name)} ${w.place}`).join(', ')
+      || `added by ${esc(famTopSet(f)?.by || 'a sibling')}`;
+    if (p.place <= TOP_N) t10.push(`${esc(famShort(f.id))} #${p.place}${p.set ? ` <span class="whois">set by ${esc(famTopSet(f)?.by || 'a sibling')}</span>` : ''} <span class="whois">(${who})</span>`);
     else others.push(`${esc(famShort(f.id))}: ${who}`);
   }
   if (t10.length) lines.push(`<span class="t10">Family top 10: ${t10.join(' · ')}</span>`);
@@ -1770,7 +1986,7 @@ function renderResults() {
     <p class="page-sub">For each item: the best (lowest) family rank, which family wants it most, and each family's rank. Ties are listed together. “Set” marks a family rank a sibling adjusted by hand.</p>
     ${(() => {
       const fams = state.families.map((fm) => ({ fm, html: familyTopsHtml(fm) })).filter((x) => x.html);
-      return fams.length ? `<section class="family-tops admin-tops"><div class="top10-head"><h2 class="section-title">Family top 10s</h2><p class="top10-note">Each family's list adds up its members' lists: 1st place is worth 10 points, 10th is worth 1.</p></div>
+      return fams.length ? `<section class="family-tops admin-tops"><div class="top10-head"><h2 class="section-title">Family top 10s</h2><p class="top10-note">Each family's list adds up its members' lists (1st place is worth 10 points, 10th is worth 1), unless a sibling set it by hand.</p></div>
         <div class="tops-compare" style="--cols:${fams.length}">${fams.map((x) => familyStripHtml(x.fm, `${x.fm.name}'s family`)).join('')}</div>
         <h3 class="strip-title each-title">Each person's list</h3>${fams.map((x) => `<details class="fam-tops"><summary>${esc(x.fm.name)}'s family</summary>${x.html}</details>`).join('')}</section>` : '';
     })()}
