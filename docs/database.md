@@ -21,6 +21,7 @@ use `create or replace`. It holds no family data.
 | `assignments_pushed` | item given to a family, as families see it | copied from `assignments` each time the admin pushes |
 | `item_edits` | change to an item | who, when, field, old and new value. Shown as "Edit history"; a change to `hidden` means the item was removed or restored |
 | `family_ranks` | a sibling's adjustment of their family's rank for an item | `family_id`, `item_id`, `rank` 1 to 5, `set_by`, `set_at`. No row means automatic |
+| `family_tops` | a sibling's hand-set family top 10 | `family_id`, `items` (up to 10 item ids, best first), `set_by`, `set_at`. No row means the family top 10 is worked out from members' own top 10s |
 | `item_drafts` | suggestion for an item | name, type, subtype, description written from the photo; `status` open, used or dismissed |
 | `import_tokens` | import token | hashed; `active = false` once an import is finished |
 | `photo_staging` | photo waiting to be moved into storage | emptied by the daily photo job |

@@ -56,6 +56,7 @@ export function makeApi(key, onInvalidLink = () => {}) {
     load: () => call('fi_load'),
     setRank: (item, rank) => call('fi_set_rank', { p_item: item, p_rank: rank }),
     setTop10: (items) => call('fi_set_top10', { p_items: items }),
+    setFamilyTop10: (items) => call('fi_set_family_top10', { p_items: items }),
     setFamilyRank: (item, rank) => call('fi_set_family_rank', { p_item: item, p_rank: rank }),
     editItem: (item, field, value, expected) => call('fi_edit_item', { p_item: item, p_field: field, p_value: value, p_expected: expected }),
     history: (item) => call('fi_item_history', { p_item: item }),

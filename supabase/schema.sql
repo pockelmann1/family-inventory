@@ -159,6 +159,16 @@ create table if not exists app.family_ranks (
   primary key (family_id, item_id)
 );
 
+-- A sibling's hand-made family top 10, best first. Without a row here the family
+-- top 10 is worked out from the members' own top 10s (see the site). Nobody's own
+-- top 10 or ranks change when a sibling sets this.
+create table if not exists app.family_tops (
+  family_id  int  primary key references app.families(id) on delete cascade,
+  items      text[] not null check (cardinality(items) between 1 and 10),
+  set_by     int  references app.people(id),
+  set_at     timestamptz not null default now()
+);
+
 create table if not exists app.import_tokens (
   token_hash  bytea primary key,
   active      boolean not null default true,
@@ -179,7 +189,7 @@ declare t text;
 begin
   foreach t in array array['families','people','items','photos','item_photos',
                            'rankings','item_edits','item_drafts','top_picks','stage','assignments',
-                           'assignments_pushed','family_ranks','import_tokens','photo_staging']
+                           'assignments_pushed','family_ranks','family_tops','import_tokens','photo_staging']
   loop
     execute format('alter table app.%I enable row level security', t);
     execute format('alter table app.%I force row level security', t);
@@ -195,7 +205,7 @@ declare t text;
 begin
   foreach t in array array['families','people','items','photos','item_photos',
                            'rankings','item_edits','item_drafts','top_picks','stage','assignments',
-                           'assignments_pushed','family_ranks','import_tokens','photo_staging']
+                           'assignments_pushed','family_ranks','family_tops','import_tokens','photo_staging']
   loop
     if not exists (select 1 from pg_policies
                    where schemaname = 'app' and tablename = t and policyname = 'owner_all') then
@@ -404,7 +414,18 @@ begin
             join app.people pp on pp.id = tp.person_id
             join app.items ti on ti.id = tp.item_id
             where (me.is_admin or pp.family_id = me.family_id) and not ti.hidden
-            group by tp.person_id) t), '{}'::jsonb)
+            group by tp.person_id) t), '{}'::jsonb),
+    -- Family top 10s a sibling set by hand: { family_id: {items, by, at} } for the
+    -- caller's family (admin: every family). Removed items drop out.
+    'family_top10', coalesce((
+      select jsonb_object_agg(ft.family_id::text, jsonb_build_object(
+               'items', coalesce((select jsonb_agg(u.id order by u.n)
+                                  from unnest(ft.items) with ordinality as u(id, n)
+                                  join app.items ui on ui.id = u.id
+                                  where not ui.hidden), '[]'::jsonb),
+               'by', sp.name, 'at', ft.set_at))
+      from app.family_tops ft left join app.people sp on sp.id = ft.set_by
+      where me.is_admin or ft.family_id = me.family_id), '{}'::jsonb)
   ) into result;
   return result;
 end $$;
@@ -522,6 +543,52 @@ begin
     raise exception 'rank must be 1 to 5' using errcode = '22023';
   end if;
   return app.family_view(p_item, me.family_id);
+end $$;
+
+-- A sibling saves their family's top 10 (a JSON array of up to 10 item ids, best
+-- first), or passes null or an empty list to go back to the automatic list.
+-- Every item must be one someone in the family ranked (or has a family rank).
+-- Nobody's own ranks or top 10 change. Children cannot do this.
+create or replace function public.fi_set_family_top10(p_key text, p_items jsonb)
+returns jsonb language plpgsql volatile security definer set search_path = '' as $$
+declare
+  me app.people;
+  ids text[];
+begin
+  me := app.person_for(p_key);
+  if me.role <> 'sibling' or me.family_id is null then
+    raise exception 'Only the siblings can adjust the family top 10.' using errcode = '42501';
+  end if;
+  if not app.ranking_open() then
+    raise exception 'Ranking is closed, so ranks and top 10s can no longer change.' using errcode = '55000';
+  end if;
+  if p_items is null or p_items = '[]'::jsonb then
+    delete from app.family_tops where family_id = me.family_id;
+    return null;
+  end if;
+  if jsonb_typeof(p_items) <> 'array' then
+    raise exception 'items must be a list' using errcode = '22023';
+  end if;
+  select coalesce(array_agg(e order by n), '{}') into ids
+  from jsonb_array_elements_text(p_items) with ordinality as x(e, n);
+  if cardinality(ids) > 10 then
+    raise exception 'a top 10 has at most 10 items' using errcode = '22023';
+  end if;
+  if cardinality(ids) <> (select count(distinct e) from unnest(ids) e) then
+    raise exception 'an item can only be in the top 10 once' using errcode = '22023';
+  end if;
+  if exists (select 1 from unnest(ids) e
+             where not exists (select 1 from app.items i where i.id = e and not i.hidden)
+                or not (exists (select 1 from app.rankings r join app.people rp on rp.id = r.person_id
+                                where r.item_id = e and rp.family_id = me.family_id)
+                        or exists (select 1 from app.family_ranks o
+                                   where o.item_id = e and o.family_id = me.family_id))) then
+    raise exception 'Only items your family ranked can go in the family top 10.' using errcode = '22023';
+  end if;
+  insert into app.family_tops (family_id, items, set_by)
+  values (me.family_id, ids, me.id)
+  on conflict (family_id) do update set items = excluded.items, set_by = excluded.set_by, set_at = now();
+  return jsonb_build_object('items', to_jsonb(ids), 'by', me.name, 'at', now());
 end $$;
 
 -- ------------------------------------------------------------- assignments
